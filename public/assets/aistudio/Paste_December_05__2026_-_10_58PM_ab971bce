@@ -1,0 +1,1220 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdarg.h>
+
+#ifdef _WIN32
+    #include <conio.h>
+    #include <windows.h>
+#else
+    #include <termios.h>
+    #include <unistd.h>
+#endif
+
+#define FILE_NAME "bank_accounts.csv"
+#define MAX_ACCOUNTS 1000
+#define LOW_BALANCE_LIMIT 500.0
+#define CIPHER_KEY "BankSecureKey2026"
+
+struct Account {
+    int accountNumber;
+    char role[25];
+    char name[100];
+    char dateOfBirth[20];
+    char gender[20];
+    char phone[20];
+    char email[100];
+    char address[200];
+    char username[50];
+    char password[150];
+    double balance;
+};
+
+/* ==================== COLOR & ERROR DISPLAY FUNCTION ==================== */
+
+void printError(const char *format, ...) {
+    va_list args;
+#ifdef _WIN32
+    HANDLE hConsole = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+    WORD savedAttr = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+
+    if (GetConsoleScreenBufferInfo(hConsole, &csbi)) {
+        savedAttr = csbi.wAttributes;
+    }
+
+    SetConsoleTextAttribute(hConsole, FOREGROUND_RED | FOREGROUND_INTENSITY);
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    SetConsoleTextAttribute(hConsole, savedAttr);
+#else
+    printf("\033[1;31m");
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    printf("\033[0m");
+#endif
+}
+
+/* ==================== UTILITY & INPUT FUNCTIONS ==================== */
+
+int equalsIgnoreCase(const char *s1, const char *s2) {
+    while (*s1 && *s2) {
+        if (tolower((unsigned char)*s1) != tolower((unsigned char)*s2)) {
+            return 0;
+        }
+        s1++;
+        s2++;
+    }
+    return (*s1 == '\0' && *s2 == '\0');
+}
+
+int getHiddenChar(void) {
+#ifdef _WIN32
+    int ch = _getch();
+    if (ch == 0 || ch == 224) {
+        _getch();
+        return -1;
+    }
+    return ch;
+#else
+    struct termios oldt, newt;
+    int ch;
+    tcgetattr(STDIN_FILENO, &oldt);
+    newt = oldt;
+    newt.c_lflag &= ~(ICANON | ECHO);
+    tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+    ch = getchar();
+    tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+    return ch;
+#endif
+}
+
+void readPasswordMasked(const char *message, char *password, int size) {
+    int i = 0;
+    int ch;
+    printf("%s", message);
+    fflush(stdout);
+
+    while (1) {
+        ch = getHiddenChar();
+        if (ch == -1) continue;
+
+        if (ch == '\r' || ch == '\n') {
+            password[i] = '\0';
+            printf("\n");
+            break;
+        } else if (ch == 8 || ch == 127) {
+            if (i > 0) {
+                i--;
+                printf("\b \b");
+                fflush(stdout);
+            }
+        } else if (isprint(ch) && i < size - 1) {
+            password[i++] = (char)ch;
+            printf("*");
+            fflush(stdout);
+        }
+    }
+}
+
+void encryptPassword(const char *plain, char *cipherHex) {
+    size_t keyLen = strlen(CIPHER_KEY);
+    size_t len = strlen(plain);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char enc = (unsigned char)plain[i] ^ (unsigned char)CIPHER_KEY[i % keyLen];
+        sprintf(cipherHex + (i * 2), "%02X", enc);
+    }
+    cipherHex[len * 2] = '\0';
+}
+
+void decryptPassword(const char *cipherHex, char *plain) {
+    size_t keyLen = strlen(CIPHER_KEY);
+    size_t hexLen = strlen(cipherHex);
+    size_t len = hexLen / 2;
+    for (size_t i = 0; i < len; i++) {
+        unsigned int byteVal = 0;
+        sscanf(cipherHex + (i * 2), "%2x", &byteVal);
+        plain[i] = (char)((unsigned char)byteVal ^ (unsigned char)CIPHER_KEY[i % keyLen]);
+    }
+    plain[len] = '\0';
+}
+
+void sanitizeForCSV(char *str) {
+    for (int i = 0; str[i] != '\0'; i++) {
+        if (str[i] == ',') {
+            str[i] = ';';
+        }
+    }
+}
+
+void readLine(const char *message, char *input, int size) {
+    printf("%s", message);
+    if (fgets(input, size, stdin) == NULL) {
+        input[0] = '\0';
+        return;
+    }
+    input[strcspn(input, "\r\n")] = '\0';
+}
+
+int readInt(const char *message) {
+    char input[100];
+    int value;
+    char extra;
+    while (1) {
+        readLine(message, input, sizeof(input));
+        if (sscanf(input, "%d %c", &value, &extra) == 1) {
+            return value;
+        }
+        printError("Invalid Number! Please enter digits only.\n");
+    }
+}
+
+double readAmount(const char *message) {
+    char input[100];
+    double amount;
+    char extra;
+    while (1) {
+        readLine(message, input, sizeof(input));
+        if (sscanf(input, "%lf %c", &amount, &extra) == 1 && amount >= 0) {
+            return amount;
+        }
+        printError("Invalid Amount! Please enter a valid positive number.\n");
+    }
+}
+
+/* ==================== VALIDATION FUNCTIONS ==================== */
+
+int isValidName(const char *name) {
+    int hasAlpha = 0;
+    if (strlen(name) == 0) return 0;
+
+    for (int i = 0; name[i] != '\0'; i++) {
+        if (isalpha((unsigned char)name[i])) {
+            hasAlpha = 1;
+        } else if (name[i] != ' ') {
+            return 0;
+        }
+    }
+    return hasAlpha;
+}
+
+int isLeapYear(int year) {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+int isValidDOB(const char *dob) {
+    if (strlen(dob) != 10) return 0;
+    if (dob[2] != '/' || dob[5] != '/') return 0;
+
+    for (int i = 0; i < 10; i++) {
+        if (i == 2 || i == 5) continue;
+        if (!isdigit((unsigned char)dob[i])) return 0;
+    }
+
+    int day   = (dob[0] - '0') * 10 + (dob[1] - '0');
+    int month = (dob[3] - '0') * 10 + (dob[4] - '0');
+    int year  = (dob[6] - '0') * 1000 + (dob[7] - '0') * 100 +
+                (dob[8] - '0') * 10 + (dob[9] - '0');
+
+    if (year < 1900 || year > 2026) return 0;
+    if (month < 1 || month > 12) return 0;
+
+    int daysInMonth[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (isLeapYear(year)) daysInMonth[2] = 29;
+
+    if (day < 1 || day > daysInMonth[month]) return 0;
+    return 1;
+}
+
+int isValidGender(char *gender) {
+    if (equalsIgnoreCase(gender, "Male") || equalsIgnoreCase(gender, "M")) {
+        strcpy(gender, "Male");
+        return 1;
+    }
+    if (equalsIgnoreCase(gender, "Female") || equalsIgnoreCase(gender, "F")) {
+        strcpy(gender, "Female");
+        return 1;
+    }
+    if (equalsIgnoreCase(gender, "Other") || equalsIgnoreCase(gender, "O")) {
+        strcpy(gender, "Other");
+        return 1;
+    }
+    return 0;
+}
+
+int isValidPhone(const char *phone) {
+    if (strlen(phone) != 11) return 0;
+    for (int i = 0; i < 11; i++) {
+        if (!isdigit((unsigned char)phone[i])) return 0;
+    }
+    return 1;
+}
+
+/* Supports standard emails (user@gmail.com) & multi-domain/hyphenated emails (253-35-156@diu.edu.bd) */
+int isValidEmail(const char *email) {
+    int len = (int)strlen(email);
+    int atCount = 0;
+    int atPos = -1;
+
+    if (len < 6) return 0;
+
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)email[i];
+        if (isspace(c) || c == ',') return 0;
+        if (c == '@') {
+            atCount++;
+            atPos = i;
+        }
+    }
+
+    if (atCount != 1 || atPos <= 0 || atPos >= len - 4) return 0;
+
+    if (email[0] == '.' || email[atPos - 1] == '.') return 0;
+    for (int i = 0; i < atPos; i++) {
+        unsigned char c = (unsigned char)email[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-' && c != '+') {
+            return 0;
+        }
+        if (c == '.' && email[i + 1] == '.') return 0;
+    }
+
+    int lastDot = -1;
+    if (email[atPos + 1] == '.' || email[atPos + 1] == '-' ||
+        email[len - 1] == '.' || email[len - 1] == '-') {
+        return 0;
+    }
+
+    for (int i = atPos + 1; i < len; i++) {
+        unsigned char c = (unsigned char)email[i];
+        if (!isalnum(c) && c != '.' && c != '-') {
+            return 0;
+        }
+        if (c == '.') {
+            if (email[i - 1] == '.' || email[i - 1] == '-' || email[i + 1] == '-') {
+                return 0;
+            }
+            lastDot = i;
+        }
+    }
+
+    if (lastDot == -1) return 0;
+    int tldLen = len - lastDot - 1;
+    if (tldLen < 2) return 0;
+
+    for (int i = lastDot + 1; i < len; i++) {
+        if (!isalpha((unsigned char)email[i])) return 0;
+    }
+
+    return 1;
+}
+
+int isValidPassword(const char *pass) {
+    int hasUpper = 0, hasLower = 0, hasSymbol = 0;
+    int len = (int)strlen(pass);
+
+    if (len < 6) {
+        printError("Password must be at least 6 characters long!\n");
+        return 0;
+    }
+
+    for (int i = 0; i < len; i++) {
+        if (isupper((unsigned char)pass[i])) hasUpper = 1;
+        else if (islower((unsigned char)pass[i])) hasLower = 1;
+        else if (ispunct((unsigned char)pass[i])) hasSymbol = 1;
+    }
+
+    if (!hasUpper || !hasLower || !hasSymbol) {
+        printError("Password must contain at least:\n");
+        if (!hasUpper)  printError("  - One Capital Letter (A-Z)\n");
+        if (!hasLower)  printError("  - One Small Letter (a-z)\n");
+        if (!hasSymbol) printError("  - One Symbol (!@#$%%^&* etc.)\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* ==================== FILE I/O & RECORD MANAGEMENT ==================== */
+
+int parseCSVLine(char *line, struct Account *acc) {
+    char *fields[11];
+    int count = 0;
+    char *ptr = line;
+
+    line[strcspn(line, "\r\n")] = '\0';
+    if (strlen(line) == 0) return 0;
+
+    fields[count++] = ptr;
+    while (*ptr != '\0' && count < 11) {
+        if (*ptr == ',') {
+            *ptr = '\0';
+            fields[count++] = ptr + 1;
+        }
+        ptr++;
+    }
+
+    if (count != 11) return 0;
+
+    acc->accountNumber = atoi(fields[0]);
+
+    strncpy(acc->role, fields[1], sizeof(acc->role) - 1);
+    acc->role[sizeof(acc->role) - 1] = '\0';
+
+    strncpy(acc->name, fields[2], sizeof(acc->name) - 1);
+    acc->name[sizeof(acc->name) - 1] = '\0';
+
+    strncpy(acc->dateOfBirth, fields[3], sizeof(acc->dateOfBirth) - 1);
+    acc->dateOfBirth[sizeof(acc->dateOfBirth) - 1] = '\0';
+
+    strncpy(acc->gender, fields[4], sizeof(acc->gender) - 1);
+    acc->gender[sizeof(acc->gender) - 1] = '\0';
+
+    strncpy(acc->phone, fields[5], sizeof(acc->phone) - 1);
+    acc->phone[sizeof(acc->phone) - 1] = '\0';
+
+    strncpy(acc->email, fields[6], sizeof(acc->email) - 1);
+    acc->email[sizeof(acc->email) - 1] = '\0';
+
+    strncpy(acc->address, fields[7], sizeof(acc->address) - 1);
+    acc->address[sizeof(acc->address) - 1] = '\0';
+
+    strncpy(acc->username, fields[8], sizeof(acc->username) - 1);
+    acc->username[sizeof(acc->username) - 1] = '\0';
+
+    strncpy(acc->password, fields[9], sizeof(acc->password) - 1);
+    acc->password[sizeof(acc->password) - 1] = '\0';
+
+    acc->balance = atof(fields[10]);
+    return 1;
+}
+
+int loadAllAccounts(struct Account accounts[]) {
+    FILE *fp = fopen(FILE_NAME, "r");
+    if (fp == NULL) return 0;
+
+    char line[1024];
+    int count = 0;
+
+    if (fgets(line, sizeof(line), fp) != NULL) {
+        if (strncmp(line, "AccountNumber,", 14) != 0) {
+            if (parseCSVLine(line, &accounts[count])) {
+                count++;
+            }
+        }
+    }
+
+    while (fgets(line, sizeof(line), fp) != NULL && count < MAX_ACCOUNTS) {
+        if (parseCSVLine(line, &accounts[count])) {
+            count++;
+        }
+    }
+
+    fclose(fp);
+    return count;
+}
+
+int saveAccountRecords(struct Account accounts[], int count) {
+    FILE *fp = fopen(FILE_NAME, "w");
+    if (fp == NULL) {
+        printError("Error: Unable to save account records to %s!\n", FILE_NAME);
+        return 0;
+    }
+
+    fprintf(fp, "AccountNumber,Role,Name,DateOfBirth,Gender,Phone,Email,Address,Username,PasswordCipher,Balance\n");
+    for (int i = 0; i < count; i++) {
+        fprintf(fp, "%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%.2f\n",
+                accounts[i].accountNumber,
+                accounts[i].role,
+                accounts[i].name,
+                accounts[i].dateOfBirth,
+                accounts[i].gender,
+                accounts[i].phone,
+                accounts[i].email,
+                accounts[i].address,
+                accounts[i].username,
+                accounts[i].password,
+                accounts[i].balance);
+    }
+
+    fclose(fp);
+    return 1;
+}
+
+/* ==================== BUILT-IN DEFAULT ACCOUNTS ==================== */
+void initializeDefaultAccounts(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count > 0) {
+        return;
+    }
+
+    struct Account defaults[5] = {
+        {1001, "Admin", "Ikhtiar Ahmed", "10/05/2003", "Male", "01711000001", "admin@bank.com", "Ashulia; Dhaka", "admin", "", 50000.00},
+        {1002, "Cashier", "Samiul Islam", "15/08/2002", "Male", "01711000002", "cashier@bank.com", "Savar; Dhaka", "cashier", "", 15000.00},
+        {1003, "AccountOfficer", "Siam Hasan", "20/11/2002", "Male", "01711000003", "officer@bank.com", "Mirpur; Dhaka", "officer", "", 20000.00},
+        {1004, "Customer", "Rahim Uddin", "12/03/2000", "Male", "01711000004", "rahim@gmail.com", "Dhanmondi; Dhaka", "customer1", "", 5000.00},
+        {1005, "Customer", "Karim Mia", "25/07/2001", "Male", "01711000005", "karim@gmail.com", "Uttara; Dhaka", "customer2", "", 300.00}
+    };
+
+    const char *plainPasswords[5] = {
+        "Admin@123",
+        "Cash@123",
+        "Offi@123",
+        "Cust@123",
+        "LowB@123"
+    };
+
+    for (int i = 0; i < 5; i++) {
+        encryptPassword(plainPasswords[i], defaults[i].password);
+    }
+
+    saveAccountRecords(defaults, 5);
+}
+
+void manualSaveRecords(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+    if (saveAccountRecords(accounts, count)) {
+        printf("\n[Save Account Records] %d account record(s) synchronized & saved to '%s'!\n",
+               count, FILE_NAME);
+    }
+}
+
+int generateAccountNumber(struct Account accounts[], int count) {
+    int maxNumber = 1000;
+    for (int i = 0; i < count; i++) {
+        if (accounts[i].accountNumber > maxNumber) {
+            maxNumber = accounts[i].accountNumber;
+        }
+    }
+    return maxNumber + 1;
+}
+
+int usernameExists(struct Account accounts[], int count, const char *username) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(accounts[i].username, username) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int emailExists(struct Account accounts[], int count, const char *email, int ignoreIndex) {
+    for (int i = 0; i < count; i++) {
+        if (i == ignoreIndex) continue;
+        if (equalsIgnoreCase(accounts[i].email, email)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int findAccountIndexByNumber(struct Account accounts[], int count, int accNum) {
+    for (int i = 0; i < count; i++) {
+        if (accounts[i].accountNumber == accNum) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char* getRoleDisplayName(const char *roleCode) {
+    if (equalsIgnoreCase(roleCode, "Admin"))          return "Admin / Bank Manager";
+    if (equalsIgnoreCase(roleCode, "Cashier"))        return "Cashier / Bank Teller (Staff)";
+    if (equalsIgnoreCase(roleCode, "AccountOfficer")) return "Account Officer / Auditor (Staff)";
+    return "Customer";
+}
+
+/* ==================== CORE BANKING OPERATIONS ==================== */
+
+void createBankAccount(const char *defaultRole, int allowRoleChoice) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count >= MAX_ACCOUNTS) {
+        printError("\nMaximum account limit reached!\n");
+        return;
+    }
+
+    struct Account acc;
+    char plainPassword[50];
+
+    printf("\n==================== CREATE BANK ACCOUNT ====================\n");
+
+    if (allowRoleChoice) {
+        while (1) {
+            printf("Select Account Role:\n");
+            printf("1. Admin / Bank Manager\n");
+            printf("2. Cashier / Bank Teller (Staff)\n");
+            printf("3. Account Officer / Auditor (Staff)\n");
+            printf("4. Customer\n");
+            int rChoice = readInt("Choose Role (1-4): ");
+
+            if (rChoice == 1)      { strcpy(acc.role, "Admin"); break; }
+            else if (rChoice == 2) { strcpy(acc.role, "Cashier"); break; }
+            else if (rChoice == 3) { strcpy(acc.role, "AccountOfficer"); break; }
+            else if (rChoice == 4) { strcpy(acc.role, "Customer"); break; }
+            else printError("Invalid Role Choice! Try Again.\n");
+        }
+    } else {
+        strncpy(acc.role, defaultRole, sizeof(acc.role) - 1);
+        acc.role[sizeof(acc.role) - 1] = '\0';
+    }
+
+    printf("Creating Account For: %s\n", getRoleDisplayName(acc.role));
+    acc.accountNumber = generateAccountNumber(accounts, count);
+
+    while (1) {
+        readLine("Enter Full Name (Letters only): ", acc.name, sizeof(acc.name));
+        if (isValidName(acc.name)) break;
+        printError("Invalid Name! Use alphabets and spaces only.\n");
+    }
+
+    while (1) {
+        readLine("Enter Date of Birth (DD/MM/YYYY): ", acc.dateOfBirth, sizeof(acc.dateOfBirth));
+        if (isValidDOB(acc.dateOfBirth)) break;
+        printError("Invalid Date of Birth! Must be a valid date in DD/MM/YYYY format.\n");
+    }
+
+    while (1) {
+        readLine("Enter Gender (Male/Female/Other): ", acc.gender, sizeof(acc.gender));
+        if (isValidGender(acc.gender)) break;
+        printError("Invalid Gender! Enter Male, Female, or Other.\n");
+    }
+
+    while (1) {
+        readLine("Enter 11-Digit Phone Number: ", acc.phone, sizeof(acc.phone));
+        if (isValidPhone(acc.phone)) break;
+        printError("Invalid Phone Number! Must be exactly 11 digits (0-9).\n");
+    }
+
+    while (1) {
+        readLine("Enter Email Address (Used for Login): ", acc.email, sizeof(acc.email));
+        if (!isValidEmail(acc.email)) {
+            printError("Invalid Email! Example: user@gmail.com or 253-35-156@diu.edu.bd\n");
+        } else if (emailExists(accounts, count, acc.email, -1)) {
+            printError("Email Already Registered! Please use another email.\n");
+        } else {
+            break;
+        }
+    }
+
+    while (1) {
+        readLine("Enter Full Address: ", acc.address, sizeof(acc.address));
+        if (strlen(acc.address) > 0) {
+            sanitizeForCSV(acc.address);
+            break;
+        }
+        printError("Address Cannot Be Empty!\n");
+    }
+
+    while (1) {
+        readLine("Create Username (min 4 chars, no spaces): ", acc.username, sizeof(acc.username));
+        if (strlen(acc.username) < 4 || strchr(acc.username, ' ') != NULL || strchr(acc.username, ',') != NULL) {
+            printError("Username must be at least 4 characters with no spaces or commas!\n");
+        } else if (usernameExists(accounts, count, acc.username)) {
+            printError("Username Already Exists! Try Another.\n");
+        } else {
+            break;
+        }
+    }
+
+    while (1) {
+        readPasswordMasked("Create Password (Capital, Small, Symbol required): ", plainPassword, sizeof(plainPassword));
+        if (isValidPassword(plainPassword)) {
+            encryptPassword(plainPassword, acc.password);
+            break;
+        }
+    }
+
+    acc.balance = readAmount("Enter Initial Deposit: ");
+    accounts[count++] = acc;
+
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nAccount Created & Saved to CSV Successfully!\n");
+        printf("Account Number : %d\n", acc.accountNumber);
+        printf("Assigned Role  : %s\n", getRoleDisplayName(acc.role));
+        printf("Login Email    : %s\n", acc.email);
+        printf("Cipher Password: %s (Encrypted)\n", acc.password);
+
+        if (acc.balance < LOW_BALANCE_LIMIT) {
+            printError("[WARNING] Low Balance Alert: Balance is below $%.2f!\n", LOW_BALANCE_LIMIT);
+        }
+    }
+}
+
+void closeDeleteAccount(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found!\n");
+        return;
+    }
+
+    printf("\n==================== CLOSE / DELETE ACCOUNT ====================\n");
+    int number = readInt("Enter Account Number to Close/Delete: ");
+    int idx = findAccountIndexByNumber(accounts, count, number);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    printf("Account Found: #%d | %s | Role: %s | Balance: %.2f\n",
+           accounts[idx].accountNumber,
+           accounts[idx].name,
+           getRoleDisplayName(accounts[idx].role),
+           accounts[idx].balance);
+
+    char confirm[10];
+    readLine("Confirm Close/Delete Account? (yes/no): ", confirm, sizeof(confirm));
+    if (!equalsIgnoreCase(confirm, "yes") && !equalsIgnoreCase(confirm, "y")) {
+        printf("Account Deletion Cancelled.\n");
+        return;
+    }
+
+    for (int i = idx; i < count - 1; i++) {
+        accounts[i] = accounts[i + 1];
+    }
+    count--;
+
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nAccount #%d Closed & Account Records Saved Successfully!\n", number);
+    }
+}
+
+void depositMoney(int restrictToAccountNum) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found!\n");
+        return;
+    }
+
+    printf("\n==================== DEPOSIT MONEY ====================\n");
+    int number = (restrictToAccountNum != -1) ? restrictToAccountNum : readInt("Enter Account Number: ");
+    int idx = findAccountIndexByNumber(accounts, count, number);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    double amount = readAmount("Enter Deposit Amount: ");
+    if (amount <= 0) {
+        printError("Amount Must Be Greater Than Zero!\n");
+        return;
+    }
+
+    accounts[idx].balance += amount;
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nDeposit Successful & Account Records Saved!\n");
+        printf("Account Holder: %s\n", accounts[idx].name);
+        printf("New Balance   : %.2f\n", accounts[idx].balance);
+    }
+}
+
+int externalVerifySufficientBalance(double currentBalance, double withdrawAmount) {
+    printf("[External Verification Service] Checking sufficient balance...\n");
+    if (withdrawAmount <= 0) {
+        printError("[Verification Result] FAILED: Withdrawal amount must be greater than 0.\n");
+        return 0;
+    }
+    if (withdrawAmount > currentBalance) {
+        printError("[Verification Result] FAILED: Insufficient Balance (Available: $%.2f).\n", currentBalance);
+        return 0;
+    }
+    printf("[Verification Result] VERIFIED: Sufficient balance confirmed.\n");
+    return 1;
+}
+
+void withdrawMoney(int restrictToAccountNum) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found!\n");
+        return;
+    }
+
+    printf("\n==================== WITHDRAW MONEY ====================\n");
+    int number = (restrictToAccountNum != -1) ? restrictToAccountNum : readInt("Enter Account Number: ");
+    int idx = findAccountIndexByNumber(accounts, count, number);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    printf("Account Holder   : %s\n", accounts[idx].name);
+    printf("Available Balance: %.2f\n", accounts[idx].balance);
+
+    double amount = readAmount("Enter Withdraw Amount: ");
+    if (!externalVerifySufficientBalance(accounts[idx].balance, amount)) {
+        return;
+    }
+
+    accounts[idx].balance -= amount;
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nWithdraw Successful & Account Records Saved!\n");
+        printf("Remaining Balance: %.2f\n", accounts[idx].balance);
+        if (accounts[idx].balance < LOW_BALANCE_LIMIT) {
+            printError("[WARNING] Low Balance Alert: Balance is now below $%.2f!\n", LOW_BALANCE_LIMIT);
+        }
+    }
+}
+
+void updateAccountInfo(int restrictToAccountNum) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found!\n");
+        return;
+    }
+
+    printf("\n==================== UPDATE ACCOUNT INFO ====================\n");
+    int number = (restrictToAccountNum != -1) ? restrictToAccountNum : readInt("Enter Account Number to Update: ");
+    int idx = findAccountIndexByNumber(accounts, count, number);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    printf("Updating Account #%d (%s)\n", accounts[idx].accountNumber, accounts[idx].name);
+
+    while (1) {
+        readLine("Enter New Full Name: ", accounts[idx].name, sizeof(accounts[idx].name));
+        if (isValidName(accounts[idx].name)) break;
+        printError("Invalid Name! Use alphabets and spaces only.\n");
+    }
+
+    while (1) {
+        readLine("Enter New 11-Digit Phone Number: ", accounts[idx].phone, sizeof(accounts[idx].phone));
+        if (isValidPhone(accounts[idx].phone)) break;
+        printError("Invalid Phone Number! Must be exactly 11 digits.\n");
+    }
+
+    while (1) {
+        char newEmail[100];
+        readLine("Enter New Email Address: ", newEmail, sizeof(newEmail));
+        if (!isValidEmail(newEmail)) {
+            printError("Invalid Email Format! Example: user@gmail.com or 253-35-156@diu.edu.bd\n");
+        } else if (emailExists(accounts, count, newEmail, idx)) {
+            printError("Email Already Registered to another account! Try another.\n");
+        } else {
+            strncpy(accounts[idx].email, newEmail, sizeof(accounts[idx].email) - 1);
+            accounts[idx].email[sizeof(accounts[idx].email) - 1] = '\0';
+            break;
+        }
+    }
+
+    while (1) {
+        readLine("Enter New Full Address: ", accounts[idx].address, sizeof(accounts[idx].address));
+        if (strlen(accounts[idx].address) > 0) {
+            sanitizeForCSV(accounts[idx].address);
+            break;
+        }
+        printError("Address Cannot Be Empty!\n");
+    }
+
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nAccount Information Updated & Saved Successfully!\n");
+    }
+}
+
+void viewAllAccounts(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Account Records Found!\n");
+        return;
+    }
+
+    printf("\n==================================================================================================\n");
+    printf("%-8s %-16s %-20s %-13s %-24s %-12s\n",
+           "Acc No", "Role", "Name", "Phone", "Email", "Balance");
+    printf("==================================================================================================\n");
+
+    for (int i = 0; i < count; i++) {
+        printf("%-8d %-16s %-20s %-13s %-24s %-12.2f\n",
+               accounts[i].accountNumber,
+               accounts[i].role,
+               accounts[i].name,
+               accounts[i].phone,
+               accounts[i].email,
+               accounts[i].balance);
+    }
+    printf("==================================================================================================\n");
+}
+
+void viewAccountDetailsAndTotalDeposit(int restrictToAccountNum) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Account Records Found!\n");
+        return;
+    }
+
+    printf("\n==================== VIEW ACCOUNT DETAILS & TOTAL DEPOSIT ====================\n");
+    int number = (restrictToAccountNum != -1) ? restrictToAccountNum : readInt("Enter Account Number: ");
+    int idx = findAccountIndexByNumber(accounts, count, number);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    printf("\nAccount Number : %d\n", accounts[idx].accountNumber);
+    printf("Role           : %s\n", getRoleDisplayName(accounts[idx].role));
+    printf("Full Name      : %s\n", accounts[idx].name);
+    printf("Date of Birth  : %s\n", accounts[idx].dateOfBirth);
+    printf("Gender         : %s\n", accounts[idx].gender);
+    printf("Phone Number   : %s\n", accounts[idx].phone);
+    printf("Email Address  : %s\n", accounts[idx].email);
+    printf("Full Address   : %s\n", accounts[idx].address);
+    printf("Username       : %s\n", accounts[idx].username);
+    printf("Balance        : %.2f\n", accounts[idx].balance);
+
+    if (accounts[idx].balance < LOW_BALANCE_LIMIT) {
+        printError("Status         : [LOW BALANCE WARNING < $%.2f]\n", LOW_BALANCE_LIMIT);
+    } else {
+        printf("Status         : Active / Healthy\n");
+    }
+
+    if (restrictToAccountNum == -1) {
+        double totalDeposit = 0.0;
+        for (int i = 0; i < count; i++) {
+            totalDeposit += accounts[i].balance;
+        }
+        printf("------------------------------------------------------------------------------\n");
+        printf("Total Bank Accounts: %d\n", count);
+        printf("Total Bank Deposit : %.2f\n", totalDeposit);
+    }
+}
+
+void monitorLowBalanceWarnings(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+    int warningCount = 0;
+
+    printf("\n==================== MONITOR LOW BALANCE WARNINGS (< $%.2f) ====================\n", LOW_BALANCE_LIMIT);
+    for (int i = 0; i < count; i++) {
+        if (accounts[i].balance < LOW_BALANCE_LIMIT) {
+            printError("[WARNING] Acc #%d | %-18s | Role: %-14s | Phone: %s | Balance: %.2f\n",
+                       accounts[i].accountNumber,
+                       accounts[i].name,
+                       accounts[i].role,
+                       accounts[i].phone,
+                       accounts[i].balance);
+            warningCount++;
+        }
+    }
+
+    if (warningCount == 0) {
+        printf("All accounts are healthy (no balance below $%.2f).\n", LOW_BALANCE_LIMIT);
+    } else {
+        printf("Total Low Balance Accounts Flagged: %d\n", warningCount);
+    }
+}
+
+void resetPassword(void) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found!\n");
+        return;
+    }
+
+    printf("\n==================== RESET PASSWORD ====================\n");
+    int accNum = readInt("Enter Your Account Number: ");
+    int idx = findAccountIndexByNumber(accounts, count, accNum);
+
+    if (idx == -1) {
+        printError("Account Not Found!\n");
+        return;
+    }
+
+    char email[100], dob[20], newPass[50];
+    while (1) {
+        readLine("Verify Email Address: ", email, sizeof(email));
+        if (isValidEmail(email)) break;
+        printError("Invalid Email Format! Please enter a valid email (e.g., user@gmail.com or 253-35-156@diu.edu.bd).\n");
+    }
+    readLine("Verify Date of Birth (DD/MM/YYYY): ", dob, sizeof(dob));
+
+    if (!equalsIgnoreCase(accounts[idx].email, email) || strcmp(accounts[idx].dateOfBirth, dob) != 0) {
+        printError("Identity Verification Failed! Email or DOB does not match.\n");
+        return;
+    }
+
+    while (1) {
+        readPasswordMasked("Enter New Password (Capital, Small, Symbol required): ", newPass, sizeof(newPass));
+        if (isValidPassword(newPass)) {
+            encryptPassword(newPass, accounts[idx].password);
+            break;
+        }
+    }
+
+    if (saveAccountRecords(accounts, count)) {
+        printf("\nPassword Reset Successfully & Saved in Ciphertext!\n");
+    }
+}
+
+/* ==================== ROLE DASHBOARDS ==================== */
+
+void adminDashboard(void) {
+    int choice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("       ADMIN / BANK MANAGER PORTAL      \n");
+        printf("========================================\n");
+        printf("1. Create Bank Account\n");
+        printf("2. Close / Delete Account\n");
+        printf("3. View All Accounts\n");
+        printf("4. Deposit Money\n");
+        printf("5. Withdraw Money\n");
+        printf("6. Reset Password\n");
+        printf("0. Logout\n");
+        printf("========================================\n");
+
+        choice = readInt("Enter Your Choice: ");
+        switch (choice) {
+            case 1: createBankAccount("Admin", 1); break;
+            case 2: closeDeleteAccount(); break;
+            case 3: viewAllAccounts(); break;
+            case 4: depositMoney(-1); break;
+            case 5: withdrawMoney(-1); break;
+            case 6: resetPassword(); break;
+            case 0: printf("Logging out of Admin / Bank Manager Portal...\n"); return;
+            default: printError("Invalid Choice! Please Try Again.\n");
+        }
+    }
+}
+
+void cashierDashboard(void) {
+    int choice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("   CASHIER / BANK TELLER (STAFF) PORTAL \n");
+        printf("========================================\n");
+        printf("1. Deposit Money\n");
+        printf("2. Withdraw Money\n");
+        printf("3. Update Account Info\n");
+        printf("4. View Account Details & Total Deposit\n");
+        printf("5. Save Account Records\n");
+        printf("6. Reset Password\n");
+        printf("0. Logout\n");
+        printf("========================================\n");
+
+        choice = readInt("Enter Your Choice: ");
+        switch (choice) {
+            case 1: depositMoney(-1); break;
+            case 2: withdrawMoney(-1); break;
+            case 3: updateAccountInfo(-1); break;
+            case 4: viewAccountDetailsAndTotalDeposit(-1); break;
+            case 5: manualSaveRecords(); break;
+            case 6: resetPassword(); break;
+            case 0: printf("Logging out of Cashier / Bank Teller Portal...\n"); return;
+            default: printError("Invalid Choice! Please Try Again.\n");
+        }
+    }
+}
+
+void accountOfficerDashboard(void) {
+    int choice;
+    while (1) {
+        printf("\n========================================\n");
+        printf(" ACCOUNT OFFICER / AUDITOR (STAFF) PORTAL \n");
+        printf("========================================\n");
+        printf("1. View All Accounts\n");
+        printf("2. View Account Details & Total Deposit\n");
+        printf("3. Monitor Low Balance Warnings (< $500)\n");
+        printf("4. Reset Password\n");
+        printf("0. Logout\n");
+        printf("========================================\n");
+
+        choice = readInt("Enter Your Choice: ");
+        switch (choice) {
+            case 1: viewAllAccounts(); break;
+            case 2: viewAccountDetailsAndTotalDeposit(-1); break;
+            case 3: monitorLowBalanceWarnings(); break;
+            case 4: resetPassword(); break;
+            case 0: printf("Logging out of Account Officer / Auditor Portal...\n"); return;
+            default: printError("Invalid Choice! Please Try Again.\n");
+        }
+    }
+}
+
+void customerDashboard(int accNumber) {
+    int choice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("             CUSTOMER PORTAL            \n");
+        printf("========================================\n");
+        printf("1. View My Account Details & Balance\n");
+        printf("2. Deposit Money\n");
+        printf("3. Withdraw Money\n");
+        printf("4. Update My Account Info\n");
+        printf("5. Reset Password\n");
+        printf("0. Logout\n");
+        printf("========================================\n");
+
+        choice = readInt("Enter Your Choice: ");
+        switch (choice) {
+            case 1: viewAccountDetailsAndTotalDeposit(accNumber); break;
+            case 2: depositMoney(accNumber); break;
+            case 3: withdrawMoney(accNumber); break;
+            case 4: updateAccountInfo(accNumber); break;
+            case 5: resetPassword(); break;
+            case 0: printf("Logging out of Customer Portal...\n"); return;
+            default: printError("Invalid Choice! Please Try Again.\n");
+        }
+    }
+}
+
+/* ==================== AUTHENTICATION & MENUS ==================== */
+
+void loginByRole(const char *expectedRole) {
+    struct Account accounts[MAX_ACCOUNTS];
+    int count = loadAllAccounts(accounts);
+
+    if (count == 0) {
+        printError("\nNo Accounts Found! Please Create an Account First.\n");
+        return;
+    }
+
+    char inputEmail[100];
+    char inputPass[50];
+    char decryptedPass[100];
+
+    printf("\n==================== %s LOGIN ====================\n", getRoleDisplayName(expectedRole));
+    while (1) {
+        readLine("Enter Email Address: ", inputEmail, sizeof(inputEmail));
+        if (isValidEmail(inputEmail)) break;
+        printError("Invalid Email! Please enter a valid email address (e.g., user@gmail.com or 253-35-156@diu.edu.bd).\n");
+    }
+    readPasswordMasked("Enter Password: ", inputPass, sizeof(inputPass));
+
+    for (int i = 0; i < count; i++) {
+        decryptPassword(accounts[i].password, decryptedPass);
+        if (equalsIgnoreCase(accounts[i].email, inputEmail) &&
+            strcmp(decryptedPass, inputPass) == 0) {
+
+            if (!equalsIgnoreCase(accounts[i].role, expectedRole)) {
+                printError("\nAccess Denied! Your account role is '%s', not '%s'.\n",
+                           getRoleDisplayName(accounts[i].role),
+                           getRoleDisplayName(expectedRole));
+                return;
+            }
+
+            printf("\nLogin Successful! Welcome, %s (%s).\n",
+                   accounts[i].name, getRoleDisplayName(accounts[i].role));
+
+            if (accounts[i].balance < LOW_BALANCE_LIMIT) {
+                printError("[WARNING] Balance Alert: Account balance ($%.2f) is below $%.2f!\n",
+                           accounts[i].balance, LOW_BALANCE_LIMIT);
+            }
+
+            if (equalsIgnoreCase(expectedRole, "Admin")) {
+                adminDashboard();
+            } else if (equalsIgnoreCase(expectedRole, "Cashier")) {
+                cashierDashboard();
+            } else if (equalsIgnoreCase(expectedRole, "AccountOfficer")) {
+                accountOfficerDashboard();
+            } else {
+                customerDashboard(accounts[i].accountNumber);
+            }
+            return;
+        }
+    }
+
+    printError("\nInvalid Email or Password!\n");
+}
+
+void rolePortalMenu(const char *roleCode) {
+    int choice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("  %s\n", getRoleDisplayName(roleCode));
+        printf("========================================\n");
+        printf("1. Login\n");
+        printf("2. Create Account\n");
+        printf("3. Reset Password\n");
+        printf("0. Back to Main Role Menu\n");
+        printf("========================================\n");
+
+        choice = readInt("Enter Your Choice: ");
+        switch (choice) {
+            case 1: loginByRole(roleCode); break;
+            case 2: createBankAccount(roleCode, 0); break;
+            case 3: resetPassword(); break;
+            case 0: return;
+            default: printError("Invalid Choice! Please Try Again.\n");
+        }
+    }
+}
+
+void staffSelectionMenu(void) {
+    int staffChoice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("          STAFF ROLE SELECTION          \n");
+        printf("========================================\n");
+        printf("1. Cashier / Bank Teller\n");
+        printf("2. Account Officer / Auditor\n");
+        printf("0. Back to Main Menu\n");
+        printf("========================================\n");
+
+        staffChoice = readInt("Select Staff Role: ");
+        switch (staffChoice) {
+            case 1: rolePortalMenu("Cashier"); break;
+            case 2: rolePortalMenu("AccountOfficer"); break;
+            case 0: return;
+            default: printError("Invalid Choice! Please Select 1, 2, or 0.\n");
+        }
+    }
+}
+
+int main(void) {
+    /* Load built-in default accounts automatically on any new PC */
+    initializeDefaultAccounts();
+
+    int roleChoice;
+    while (1) {
+        printf("\n========================================\n");
+        printf("  BANKING TRANSACTION MANAGEMENT SYSTEM \n");
+        printf("========================================\n");
+        printf("1. Admin / Bank Manager\n");
+        printf("2. Staff (Cashier / Account Officer)\n");
+        printf("3. Customer\n");
+        printf("0. Exit\n");
+        printf("========================================\n");
+
+        roleChoice = readInt("Select Your Role: ");
+        switch (roleChoice) {
+            case 1: rolePortalMenu("Admin"); break;
+            case 2: staffSelectionMenu(); break;
+            case 3: rolePortalMenu("Customer"); break;
+            case 0:
+                printf("\nThank You for Using Banking Transaction Management System!\n");
+                return 0;
+            default:
+                printError("\nInvalid Choice! Please Select 1, 2, 3, or 0.\n");
+        }
+    }
+    return 0;
+}
+
+
+
+

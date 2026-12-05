@@ -1,0 +1,6 @@
+{
+  "name": "Meridian National Bank",
+  "description": "Enterprise banking transaction management platform with role-based portals, atomic ledger operations, and real-time account monitoring.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
